@@ -8,6 +8,12 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+from agents.evidence import remove_simulator_metadata
+from monitoring.reading_identity import (
+    sensor_evidence_payload,
+    stable_reading_identity
+)
+
 
 class InvestigationAgent:
 
@@ -40,14 +46,14 @@ class InvestigationAgent:
         self.df = pd.read_csv(data_path)
 
         self.required_columns = [
-            "scenario",
             "status",
             "shock_risk",
             "fire_risk",
             "leakage_current",
             "grounding_status",
             "current",
-            "temperature"
+            "temperature",
+            "early_warning"
         ]
 
         missing = [
@@ -79,11 +85,11 @@ class InvestigationAgent:
 
     def parse_boolean(self, value):
 
+        if value is None or pd.isna(value):
+            raise ValueError("Missing Boolean sensor value.")
+
         if isinstance(value, bool):
             return value
-
-        if pd.isna(value):
-            return False
 
         normalized = str(value).strip().lower()
 
@@ -117,7 +123,8 @@ class InvestigationAgent:
         row_index,
         follow_up_question=None,
         missing_information=None,
-        previous_report=None
+        previous_report=None,
+        source_reading_id=None
     ):
 
         if not isinstance(row_index, int):
@@ -134,6 +141,24 @@ class InvestigationAgent:
             )
 
         row = self.df.iloc[row_index]
+
+        identity = None
+        if "reading_id" in row.index and "timestamp" in row.index:
+            identity = stable_reading_identity(
+                row,
+                os.path.basename(self.data_path)
+            )
+
+        if (
+            source_reading_id is not None
+            and (
+                identity is None
+                or identity["source_reading_id"] != source_reading_id
+            )
+        ):
+            raise ValueError(
+                "Sensor reading changed while the investigation was starting."
+            )
 
         print(
             f"\n[Investigation Agent] Examining reading "
@@ -155,9 +180,7 @@ class InvestigationAgent:
             row["fire_risk"]
         )
 
-        early_warning = self.parse_boolean(
-            row["early_warning"]
-        ) if "early_warning" in row.index else False
+        early_warning = self.parse_boolean(row["early_warning"])
 
         warning_type = str(
             row.get("warning_type", "No Warning")
@@ -314,11 +337,21 @@ class InvestigationAgent:
 
         report = {
 
-            # Scenario is retained as simulator metadata.
-            # It is not provided to Gemini as evidence.
-            "scenario": str(row["scenario"]),
+            "scenario": (
+                str(row["scenario"])
+                if "scenario" in row.index
+                else None
+            ),
 
             "status": str(row["status"]),
+
+            "source_reading_id": (
+                identity["source_reading_id"]
+                if identity
+                else source_reading_id
+            ),
+
+            "sensor_evidence": sensor_evidence_payload(row),
 
             "evidence": evidence,
 
@@ -366,7 +399,7 @@ class InvestigationAgent:
         # -----------------------------------------
 
         previous_context = json.dumps(
-            previous_report or {},
+            remove_simulator_metadata(previous_report or {}),
             indent=2,
             default=str
         )
@@ -394,7 +427,7 @@ FOLLOW-UP QUESTION:
 {follow_up_question or "No specific follow-up question."}
 
 MISSING INFORMATION REQUESTED:
-{json.dumps(missing_information or [], indent=2)}
+{json.dumps(remove_simulator_metadata(missing_information or []), indent=2)}
 
 PREVIOUS INVESTIGATION REPORT:
 {previous_context}

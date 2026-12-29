@@ -1,157 +1,152 @@
+import pandas as pd
+import pytest
 
-import sys
-from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-
+import agents.orchestrator as orchestrator_module
 from agents.orchestrator import AgentOrchestrator
 
 
-DATA_PATH = PROJECT_ROOT / "data" / "detected_hazards.csv"
+class StubInvestigation:
+    def __init__(self, calls):
+        self.df = pd.DataFrame([{}])
+        self.calls = calls
 
+    def refresh_data(self):
+        return None
 
-print("\n======================================")
-print(" POWERGUARD AI DELEGATION TEST")
-print("======================================")
-
-
-try:
-
-    orchestrator = AgentOrchestrator(DATA_PATH)
-
-    reading_index = 111
-
-    # Controlled AI decisions for testing delegation
-    decisions = [
-        {
-            "confidence_level": "Moderate",
-            "decision": "request_more_investigation",
-            "evidence_quality": "Additional evidence review requested.",
-            "missing_information": [
-                "Circuit load rating",
-                "Duration of elevated temperature"
-            ],
-            "inconsistencies": [],
-            "reasoning": (
-                "The available evidence needs further investigation."
+    def investigate(self, row_index, **kwargs):
+        self.calls.append(("investigation", kwargs.get("follow_up_question")))
+        follow_up = kwargs.get("follow_up_question") is not None
+        return {
+            "ai_status": "Success",
+            "scenario": "orchestrator-scenario-label",
+            "status": "Fire Hazard",
+            "evidence": ["High temperature detected"],
+            "investigation_type": (
+                "Follow-up investigation" if follow_up
+                else "Initial investigation"
             ),
-            "ai_status": "Success"
-        },
-        {
-            "confidence_level": "Low",
-            "decision": "escalate_for_human_review",
-            "evidence_quality": "Uncertainty remains after follow-up.",
-            "missing_information": [],
-            "inconsistencies": [],
-            "reasoning": (
-                "Human inspection is required."
-            ),
-            "ai_status": "Success"
         }
+
+
+class StubDiagnosis:
+    def __init__(self, calls):
+        self.df = pd.DataFrame([{}])
+        self.calls = calls
+
+    def refresh_data(self):
+        return None
+
+    def diagnose(self, row_index, **kwargs):
+        self.calls.append(("diagnosis", kwargs.get("review_question")))
+        follow_up = kwargs.get("review_question") is not None
+        return {
+            "ai_status": "Success",
+            "possible_causes": ["Possible overheating"],
+            "supporting_evidence": ["High temperature detected"],
+            "review_type": "Diagnosis review" if follow_up else "Initial",
+        }
+
+
+class StubConfidence:
+    def __init__(self, calls, results):
+        self.calls = calls
+        self.results = list(results)
+
+    def assess(self, investigation, diagnosis):
+        self.calls.append(("confidence", investigation, diagnosis))
+        return self.results.pop(0)
+
+
+def build_orchestrator(confidence_results, calls):
+    orchestrator = AgentOrchestrator.__new__(AgentOrchestrator)
+    orchestrator.investigation_agent = StubInvestigation(calls)
+    orchestrator.diagnosis_agent = StubDiagnosis(calls)
+    orchestrator.confidence_agent = StubConfidence(calls, confidence_results)
+    return orchestrator
+
+
+def confidence_result(decision, status="Success"):
+    return {
+        "ai_status": status,
+        "decision": decision,
+        "reasoning": "Review available evidence.",
+        "missing_information": ["Circuit rating"],
+    }
+
+
+def test_orchestrator_delegates_once_and_preserves_reports_without_actions(
+    monkeypatch,
+):
+    calls = []
+    alerts = []
+
+    def fake_alert(report, source_reading_id=None):
+        alerts.append((report, source_reading_id))
+        return {"success": False, "message": "No alert required"}
+
+    monkeypatch.setattr(orchestrator_module, "generate_alert", fake_alert)
+    orchestrator = build_orchestrator(
+        [
+            confidence_result("request_more_investigation"),
+            confidence_result("escalate_for_human_review"),
+        ],
+        calls,
+    )
+
+    report = orchestrator.run_workflow(0)
+
+    assert [call[0] for call in calls] == [
+        "investigation",
+        "diagnosis",
+        "confidence",
+        "investigation",
+        "diagnosis",
+        "confidence",
+    ]
+    assert report["review_rounds"] == 1
+    assert report["orchestrator_decision"] == (
+        "Human review required - review limit reached"
+    )
+    assert report["investigation"]["evidence"] == [
+        "High temperature detected"
+    ]
+    assert report["diagnosis"]["possible_causes"] == [
+        "Possible overheating"
+    ]
+    assert report["workflow_status"] == "Completed"
+    assert len(alerts) == 1
+    assert alerts[0][0]["investigation"] == report["investigation"]
+    assert alerts[0][0]["diagnosis"] == report["diagnosis"]
+    assert alerts[0][1] is None
+
+
+def test_orchestrator_escalates_agent_failure_and_enforces_no_execution(
+    monkeypatch,
+):
+    calls = []
+    monkeypatch.setattr(
+        orchestrator_module,
+        "generate_alert",
+        lambda report, source_reading_id=None: {
+            "success": False,
+            "message": "No alert required",
+        },
+    )
+    orchestrator = build_orchestrator(
+        [confidence_result("accept_current_assessment", status="Failed")],
+        calls,
+    )
+
+    report = orchestrator.run_workflow(0)
+
+    assert report["orchestrator_decision"] == "Human review required"
+    assert report["review_rounds"] == 0
+    assert [call[0] for call in calls] == [
+        "investigation",
+        "diagnosis",
+        "confidence",
     ]
 
-    assessment_count = {"value": 0}
-
-    def controlled_assessment(
-        investigation_report,
-        diagnosis_report
-    ):
-
-        index = assessment_count["value"]
-        assessment_count["value"] += 1
-
-        print(
-            "\nControlled Confidence Assessment:",
-            index + 1
-        )
-
-        return decisions[index]
-
-    # Temporarily replace confidence assessment for this test
-    orchestrator.confidence_agent.assess = controlled_assessment
-
-    print("\nTesting forced follow-up delegation...")
-    print("Reading:", reading_index)
-
-    final_report = orchestrator.run_workflow(reading_index)
-
-    # Verify two confidence assessments occurred
-    assert assessment_count["value"] == 2, (
-        "Expected exactly two confidence assessments."
-    )
-
-    # Verify exactly one review round
-    assert final_report["review_rounds"] == 1, (
-        "Follow-up review was not executed."
-    )
-
-    # Verify final escalation
-    assert final_report["orchestrator_decision"] == (
-        "Human review required - review limit reached"
-    ), "Unexpected final orchestrator decision."
-
-    # Verify follow-up investigation actually ran
-    assert (
-        final_report["investigation"]["investigation_type"]
-        == "Follow-up investigation"
-    ), "Follow-up investigation did not execute."
-
-    # Verify diagnosis was reviewed
-    assert (
-        final_report["diagnosis"]["review_type"]
-        == "Diagnosis review"
-    ), "Diagnosis review did not execute."
-
-    # Verify collaboration trace
-    trace = final_report["agent_trace"]
-
-    investigation_followup = any(
-        event.get("agent") == "Investigation Agent"
-        and event.get("stage") == "Follow-up Review"
-        for event in trace
-    )
-
-    diagnosis_followup = any(
-        event.get("agent") == "Diagnosis Agent"
-        and event.get("stage") == "Follow-up Review"
-        for event in trace
-    )
-
-    if not investigation_followup:
-        raise AssertionError(
-            "Investigation follow-up missing from trace."
-        )
-
-    if not diagnosis_followup:
-        raise AssertionError(
-            "Diagnosis review missing from trace."
-        )
-
-    print("\n========== DELEGATION RESULTS ==========")
-
-    print("Confidence assessments:", assessment_count["value"])
-    print("Review rounds:", final_report["review_rounds"])
-    print("Investigation follow-up: PASSED")
-    print("Diagnosis review: PASSED")
-    print("Final escalation: PASSED")
-
-    print("\n========== AGENT TRACE ==========")
-
-    for event in trace:
-        print(
-            event.get("stage"),
-            "|",
-            event.get("agent"),
-            "|",
-            event.get("action")
-        )
-
-    print("\nALL AGENT DELEGATION TESTS PASSED!")
-
-except Exception as error:
-
-    print("\nAGENT DELEGATION TEST FAILED!")
-    print("Error:", error)
-
-    raise
+    monkeypatch.setattr(orchestrator_module, "NO_EXECUTION", False)
+    with pytest.raises(RuntimeError, match="Physical execution is disabled"):
+        orchestrator.run_workflow(0)

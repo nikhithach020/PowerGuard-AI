@@ -1,63 +1,110 @@
-
-import sys
-from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+import pandas as pd
+import pytest
 
 from agents.investigation_agent import InvestigationAgent
 
-DATA_PATH = PROJECT_ROOT / "data" / "detected_hazards.csv"
 
-print("\n====================================")
-print(" POWERGUARD AI INVESTIGATION TEST")
-print("====================================")
+class FakeModels:
+    def __init__(self, response_text="Investigation complete"):
+        self.response_text = response_text
+        self.prompts = []
 
-try:
+    def generate_content(self, model, contents):
+        self.prompts.append(contents)
+        return type("Response", (), {"text": self.response_text})()
 
-    agent = InvestigationAgent(DATA_PATH)
 
-    # Find a reading with a detected hazard
-    hazard_rows = agent.df[
-        (agent.df["shock_risk"] == True) |
-        (agent.df["fire_risk"] == True)
-    ]
+class FakeClient:
+    def __init__(self, response_text="Investigation complete"):
+        self.models = FakeModels(response_text)
 
-    if hazard_rows.empty:
-        print("No hazard readings found.")
-        raise SystemExit(1)
 
-    # Get the first abnormal reading's original index
-    row_index = int(hazard_rows.index[0])
+def make_dataset(path, **updates):
+    row = {
+        "reading_id": 41,
+        "timestamp": "2026-12-22 10:41:00",
+        "scenario": "simulator-label-should-not-leak",
+        "status": "Fire Hazard",
+        "voltage": 230.0,
+        "current": 18.5,
+        "temperature": 72.0,
+        "leakage_current": 0.8,
+        "grounding_status": "normal",
+        "shock_risk": False,
+        "fire_risk": True,
+        "early_warning": False,
+        "warning_type": "Fire Hazard",
+        "temperature_change": 4.2,
+        "current_change": 1.1,
+        "leakage_change": 0.0,
+        "trend_evidence": "Temperature and current are increasing together",
+    }
+    row.update(updates)
+    pd.DataFrame([row]).to_csv(path, index=False)
+    return str(path)
 
-    print("\nTesting reading:", row_index)
 
-    report = agent.investigate(row_index)
+def make_agent(path, response_text="Investigation complete"):
+    agent = InvestigationAgent.__new__(InvestigationAgent)
+    agent.data_path = path
+    agent.df = pd.read_csv(path)
+    agent.client = FakeClient(response_text)
+    agent.model = "mock-model"
+    return agent
 
-    print("\nSCENARIO:")
-    print(report["scenario"])
 
-    print("\nSTATUS:")
-    print(report["status"])
+def test_investigation_passes_sensor_evidence_and_excludes_scenario(tmp_path):
+    path = make_dataset(tmp_path / "readings.csv")
+    agent = make_agent(path)
 
-    print("\nPYTHON-DETECTED EVIDENCE:")
-    for item in report["evidence"]:
-        print("-", item)
+    report = agent.investigate(
+        0,
+        previous_report={"scenario": "simulator-label-should-not-leak"},
+    )
 
-    print("\nGEMINI STATUS:")
-    print(report["ai_status"])
+    assert report["ai_status"] == "Success"
+    assert report["scenario"] == "simulator-label-should-not-leak"
+    assert report["sensor_evidence"]["current"] == 18.5
+    assert "scenario" not in report["sensor_evidence"]
+    assert "18.5" in agent.client.models.prompts[0]
+    assert (
+        "simulator-label-should-not-leak"
+        not in agent.client.models.prompts[0]
+    )
 
-    print("\nGEMINI INVESTIGATION:")
-    print(report["gemini_analysis"])
 
-    if report["ai_status"] == "Success":
-        print("\nTEST PASSED: Gemini investigation completed!")
-    else:
-        print("\nTEST INCOMPLETE: Check the Gemini error.")
+@pytest.mark.parametrize(
+    "column,value",
+    [
+        ("shock_risk", ""),
+        ("fire_risk", "not-a-boolean"),
+        ("early_warning", None),
+    ],
+)
+def test_malformed_sensor_risk_is_rejected_before_gemini(
+    tmp_path, column, value
+):
+    path = make_dataset(tmp_path / f"readings-{column}.csv", **{column: value})
+    agent = make_agent(path)
 
-except Exception as error:
+    with pytest.raises(ValueError):
+        agent.investigate(0)
 
-    print("\nTEST FAILED!")
-    print("Error:", error)
+    assert agent.client.models.prompts == []
 
-print("\n====================================")
+
+def test_follow_up_prompt_also_excludes_scenario_metadata(tmp_path):
+    path = make_dataset(tmp_path / "follow-up.csv")
+    agent = make_agent(path)
+
+    report = agent.investigate(
+        0,
+        follow_up_question="Recheck the observed trend.",
+        previous_report={"scenario_label": "simulator-label-should-not-leak"},
+    )
+
+    assert report["investigation_type"] == "Follow-up investigation"
+    assert (
+        "simulator-label-should-not-leak"
+        not in agent.client.models.prompts[0]
+    )

@@ -1,6 +1,8 @@
 
 venv/
 .venv/
+.pytest_cache/
+.mypy_cache/
 __pycache__/
 *.py[cod]
 
@@ -9,6 +11,11 @@ __pycache__/
 !.env.example
 
 .streamlit/secrets.toml
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.sqlite-journal
 data/powerguard.db
 data/agent_reports.jsonl
 data/monitor.log

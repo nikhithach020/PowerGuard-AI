@@ -8,6 +8,9 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+from agents.evidence import remove_simulator_metadata
+from monitoring.reading_identity import stable_reading_identity
+
 
 class DiagnosisAgent:
 
@@ -46,7 +49,8 @@ class DiagnosisAgent:
             "leakage_current",
             "grounding_status",
             "shock_risk",
-            "fire_risk"
+            "fire_risk",
+            "early_warning"
         ]
 
         missing = [
@@ -78,11 +82,11 @@ class DiagnosisAgent:
 
     def parse_boolean(self, value):
 
+        if value is None or pd.isna(value):
+            raise ValueError("Missing Boolean sensor value.")
+
         if isinstance(value, bool):
             return value
-
-        if pd.isna(value):
-            return False
 
         normalized = str(value).strip().lower()
 
@@ -124,7 +128,8 @@ class DiagnosisAgent:
         row_index,
         review_question=None,
         investigation_report=None,
-        previous_report=None
+        previous_report=None,
+        source_reading_id=None
     ):
 
         if not isinstance(row_index, int):
@@ -140,6 +145,24 @@ class DiagnosisAgent:
             )
 
         row = self.df.iloc[row_index]
+
+        identity = None
+        if "reading_id" in row.index and "timestamp" in row.index:
+            identity = stable_reading_identity(
+                row,
+                os.path.basename(self.data_path)
+            )
+
+        if (
+            source_reading_id is not None
+            and (
+                identity is None
+                or identity["source_reading_id"] != source_reading_id
+            )
+        ):
+            raise ValueError(
+                "Sensor reading changed while the diagnosis was starting."
+            )
 
         print(
             f"\n[Diagnosis Agent] Analysing reading "
@@ -163,9 +186,7 @@ class DiagnosisAgent:
             row["fire_risk"]
         )
 
-        early_warning = self.parse_boolean(
-            row["early_warning"]
-        ) if "early_warning" in row.index else False
+        early_warning = self.parse_boolean(row["early_warning"])
 
         warning_type = str(
             row.get("warning_type", "No Warning")
@@ -337,6 +358,12 @@ class DiagnosisAgent:
 
             "status": str(row["status"]),
 
+            "source_reading_id": (
+                identity["source_reading_id"]
+                if identity
+                else source_reading_id
+            ),
+
             "possible_causes": possible_causes,
 
             "supporting_evidence": evidence,
@@ -428,10 +455,10 @@ SENSOR DATA:
 {json.dumps(sensor_data, indent=2)}
 
 INVESTIGATION AGENT REPORT:
-{json.dumps(investigation_report or {}, indent=2, default=str)}
+{json.dumps(remove_simulator_metadata(investigation_report or {}), indent=2, default=str)}
 
 PREVIOUS DIAGNOSIS:
-{json.dumps(previous_report or {}, indent=2, default=str)}
+{json.dumps(remove_simulator_metadata(previous_report or {}), indent=2, default=str)}
 
 REVIEW QUESTION:
 {review_question or "No specific review question."}

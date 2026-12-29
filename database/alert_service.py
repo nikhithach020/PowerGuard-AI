@@ -2,7 +2,12 @@
 from database.db import get_connection
 
 
-def generate_alert(final_report, reading_id=None):
+def generate_alert(
+    final_report,
+    reading_id=None,
+    source_reading_id=None
+):
+    """Persist one aggregate alert for a stable sensor-reading identity."""
 
     if not isinstance(final_report, dict):
         raise ValueError("Invalid workflow report.")
@@ -145,25 +150,81 @@ def generate_alert(final_report, reading_id=None):
     connection = get_connection()
 
     try:
+        if source_reading_id is not None:
+            if (
+                not isinstance(source_reading_id, str)
+                or not source_reading_id.strip()
+            ):
+                raise ValueError("Invalid source reading identifier.")
 
-        cursor = connection.execute(
-            """
-            INSERT INTO alerts
-            (
-                reading_id,
-                alert_type,
-                severity,
-                message
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                """
+                SELECT alert_id, alert_type, severity, message
+                FROM alerts
+                WHERE source_reading_id = ?
+                """,
+                (source_reading_id,)
+            ).fetchone()
+
+            if existing:
+                if existing["alert_type"] != alert_type:
+                    raise ValueError(
+                        "A different aggregate alert already exists for "
+                        f"source reading {source_reading_id}: "
+                        f"{existing['alert_type']} != {alert_type}."
+                    )
+
+                return {
+                    "success": True,
+                    "alert_id": existing["alert_id"],
+                    "alert_type": existing["alert_type"],
+                    "severity": existing["severity"],
+                    "message": existing["message"],
+                    "source_reading_id": source_reading_id,
+                    "duplicate": True
+                }
+
+        if source_reading_id is None:
+            cursor = connection.execute(
+                """
+                INSERT INTO alerts
+                (
+                    reading_id,
+                    alert_type,
+                    severity,
+                    message
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    reading_id,
+                    alert_type,
+                    severity,
+                    message
+                )
             )
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                reading_id,
-                alert_type,
-                severity,
-                message
+        else:
+            cursor = connection.execute(
+                """
+                INSERT INTO alerts
+                (
+                    reading_id,
+                    alert_type,
+                    severity,
+                    message,
+                    source_reading_id
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    reading_id,
+                    alert_type,
+                    severity,
+                    message,
+                    source_reading_id
+                )
             )
-        )
 
         connection.commit()
 
@@ -172,7 +233,9 @@ def generate_alert(final_report, reading_id=None):
             "alert_id": cursor.lastrowid,
             "alert_type": alert_type,
             "severity": severity,
-            "message": message
+            "message": message,
+            "source_reading_id": source_reading_id,
+            "duplicate": False
         }
 
     except Exception:
@@ -195,12 +258,24 @@ def get_alert_history(limit=50):
     connection = get_connection()
 
     try:
+        alert_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(alerts)"
+            ).fetchall()
+        }
+        source_reading_column = (
+            "source_reading_id"
+            if "source_reading_id" in alert_columns
+            else "NULL AS source_reading_id"
+        )
 
         alerts = connection.execute(
-            """
+            f"""
             SELECT
                 alert_id,
                 reading_id,
+                {source_reading_column},
                 alert_type,
                 severity,
                 message,

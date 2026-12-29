@@ -5,6 +5,8 @@ import json
 from dotenv import load_dotenv
 from google import genai
 
+from agents.evidence import remove_simulator_metadata
+
 
 class ConfidenceAgent:
 
@@ -61,6 +63,7 @@ class ConfidenceAgent:
             "investigation_agent": investigation_report,
             "diagnosis_agent": diagnosis_report
         }
+        agent_reports = remove_simulator_metadata(agent_reports)
 
         prompt = f"""
 You are the independent Confidence Assessment Agent

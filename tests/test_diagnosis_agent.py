@@ -1,68 +1,91 @@
-
-import sys
-from pathlib import Path
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
+import pandas as pd
 
 from agents.diagnosis_agent import DiagnosisAgent
 
-DATA_PATH = PROJECT_ROOT / "data" / "detected_hazards.csv"
 
-print("\n====================================")
-print(" POWERGUARD AI DIAGNOSIS TEST")
-print("====================================")
+class FakeModels:
+    def __init__(self, response_text):
+        self.response_text = response_text
+        self.prompts = []
 
-try:
+    def generate_content(self, model, contents):
+        self.prompts.append(contents)
+        return type("Response", (), {"text": self.response_text})()
 
-    agent = DiagnosisAgent(DATA_PATH)
 
-    # Find a reading with a detected hazard
-    hazard_rows = agent.df[
-        (agent.df["shock_risk"] == True) |
-        (agent.df["fire_risk"] == True)
-    ]
+class FakeClient:
+    def __init__(self, response_text):
+        self.models = FakeModels(response_text)
 
-    if hazard_rows.empty:
-        print("No hazard readings found.")
-        raise SystemExit(1)
 
-    row_index = int(hazard_rows.index[0])
+def make_dataset(path):
+    pd.DataFrame([{
+        "reading_id": 41,
+        "timestamp": "2026-12-22 10:41:00",
+        "scenario": "diagnosis-scenario-label",
+        "status": "Fire Hazard",
+        "voltage": 230.0,
+        "current": 18.5,
+        "temperature": 72.0,
+        "leakage_current": 0.8,
+        "grounding_status": "normal",
+        "shock_risk": False,
+        "fire_risk": True,
+        "early_warning": False,
+        "warning_type": "Fire Hazard",
+        "temperature_change": 4.2,
+        "current_change": 1.1,
+        "leakage_change": 0.0,
+        "trend_evidence": "Temperature and current are increasing together",
+    }]).to_csv(path, index=False)
+    return str(path)
 
-    print("\nTesting reading:", row_index)
 
-    report = agent.diagnose(row_index)
+def make_agent(path, response_text):
+    agent = DiagnosisAgent.__new__(DiagnosisAgent)
+    agent.data_path = path
+    agent.df = pd.read_csv(path)
+    agent.client = FakeClient(response_text)
+    agent.model = "mock-model"
+    return agent
 
-    print("\nSTATUS:")
-    print(report["status"])
 
-    print("\nPYTHON-PREDICTED ROOT CAUSES:")
+def test_diagnosis_receives_investigation_evidence_without_scenario(tmp_path):
+    path = make_dataset(tmp_path / "readings.csv")
+    agent = make_agent(path, "Possible overheating; inspection needed")
 
-    for cause in report["possible_causes"]:
-        print("-", cause)
+    report = agent.diagnose(
+        0,
+        investigation_report={
+            "scenario": "diagnosis-scenario-label",
+            "evidence": ["High temperature detected"],
+        },
+        previous_report={
+            "nested": {"scenario_label": "diagnosis-scenario-label"},
+        },
+    )
 
-    print("\nSUPPORTING EVIDENCE:")
+    prompt = agent.client.models.prompts[0]
+    assert report["ai_status"] == "Success"
+    assert "High temperature detected" in prompt
+    assert "diagnosis-scenario-label" not in prompt
+    assert report["possible_causes"]
+    assert all(
+        cause.lower().startswith("possible ")
+        for cause in report["possible_causes"]
+    )
 
-    for item in report["supporting_evidence"]:
-        print("-", item)
 
-    print("\nGEMINI STATUS:")
-    print(report["ai_status"])
+def test_empty_gemini_response_is_reported_as_failed_without_losing_evidence(
+    tmp_path,
+):
+    path = make_dataset(tmp_path / "empty-response.csv")
+    agent = make_agent(path, "")
 
-    print("\nGEMINI DIAGNOSIS:")
-    print(report["gemini_diagnosis"])
+    report = agent.diagnose(0)
 
-    print("\nRECOMMENDATION:")
-    print(report["recommendation"])
-
-    if report["ai_status"] == "Success":
-        print("\nTEST PASSED: Diagnosis completed!")
-    else:
-        print("\nTEST INCOMPLETE: Check the Gemini error.")
-
-except Exception as error:
-
-    print("\nTEST FAILED!")
-    print("Error:", error)
-
-print("\n====================================")
+    assert report["ai_status"] == "Failed"
+    assert report["supporting_evidence"]
+    assert "Possible" in report["recommendation"] or (
+        "qualified electrician" in report["recommendation"].lower()
+    )

@@ -1,73 +1,116 @@
-import sys
+import inspect
+
+import pytest
 from pathlib import Path
-import uuid
+from streamlit.testing.v1 import AppTest
 
-# Add PowerGuard-AI project root to Python path
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-
+import database.db as db
 from database.auth import (
+    authenticate_user,
+    hash_password,
     register_user,
-    authenticate_user
+    verify_password,
 )
 
-from database.db import get_connection
+
+@pytest.fixture
+def isolated_database(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "auth.sqlite")
+    db.initialize_database()
 
 
-test_email = f"test_{uuid.uuid4().hex[:8]}@example.com"
-test_password = "PowerGuard@123"
-
-print("\n===== POWERGUARD AI AUTH TEST =====")
-
-try:
-
-    # Test 1: Registration
+def test_customer_registration_and_login_keep_existing_interface(
+    isolated_database,
+):
     success, message = register_user(
         "Test Customer",
-        test_email,
-        test_password
+        "customer@example.test",
+        "PowerGuard@123",
     )
 
-    print("\nRegistration:", message)
-
-    if not success:
-        raise Exception("Registration test failed.")
-
-    # Test 2: Correct password login
+    assert success is True
+    assert "created" in message.lower()
     user = authenticate_user(
-        test_email,
-        test_password
+        "CUSTOMER@example.test",
+        "PowerGuard@123",
     )
+    assert user is not None
+    assert user["full_name"] == "Test Customer"
+    assert user["role"] == "customer"
 
-    if user:
-        print("\nLogin: SUCCESS")
-        print("User:", user["full_name"])
-        print("Role:", user["role"])
-    else:
-        raise Exception("Login test failed.")
 
-    # Test 3: Incorrect password
-    wrong_login = authenticate_user(
-        test_email,
-        "WrongPassword123"
+def test_registration_cannot_grant_officer_or_admin_privileges(
+    isolated_database,
+):
+    assert "role" not in inspect.signature(register_user).parameters
+    with pytest.raises(TypeError):
+        register_user(
+            "Privileged Customer",
+            "privileged@example.test",
+            "PowerGuard@123",
+            "admin",
+        )
+
+    success, _ = register_user(
+        "Ordinary Customer",
+        "ordinary@example.test",
+        "PowerGuard@123",
     )
+    assert success is True
 
-    if wrong_login is None:
-        print("\nIncorrect password: REJECTED")
-    else:
-        raise Exception("Incorrect password was accepted.")
+    connection = db.get_connection()
+    try:
+        role = connection.execute(
+            "SELECT role FROM users WHERE email = ?",
+            ("ordinary@example.test",),
+        ).fetchone()["role"]
+    finally:
+        connection.close()
 
-    print("\nALL AUTHENTICATION TESTS PASSED!")
+    assert role == "customer"
 
-finally:
 
-    # Remove temporary test account
-    connection = get_connection()
+def test_password_hashing_invalid_login_and_unauthorized_access(
+    isolated_database,
+):
+    stored_hash = hash_password("PowerGuard@123")
+    assert stored_hash != "PowerGuard@123"
+    assert verify_password("PowerGuard@123", stored_hash) is True
+    assert verify_password("WrongPassword123", stored_hash) is False
 
-    connection.execute(
-        "DELETE FROM users WHERE email = ?",
-        (test_email,)
+    success, _ = register_user(
+        "Test Customer",
+        "customer@example.test",
+        "PowerGuard@123",
     )
+    assert success is True
+    assert authenticate_user(
+        "customer@example.test",
+        "WrongPassword123",
+    ) is None
+    assert authenticate_user(
+        "missing@example.test",
+        "PowerGuard@123",
+    ) is None
+    assert register_user(
+        "Invalid",
+        "not-an-email",
+        "PowerGuard@123",
+    )[0] is False
 
-    connection.commit()
-    connection.close()
+
+def test_dashboard_stops_before_protected_content_for_anonymous_user():
+    project_root = Path(__file__).resolve().parent.parent
+    app = AppTest.from_file(
+        str(project_root / "dashboard" / "app.py"),
+        default_timeout=10,
+    )
+    app.run()
+
+    assert not app.exception
+    assert app.session_state["user"] is None
+    assert any(
+        button.label == "Login to PowerGuard AI"
+        for button in app.button
+    )
+    assert not app.radio
